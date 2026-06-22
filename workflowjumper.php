@@ -167,4 +167,65 @@ class WorkflowJumper
         \CBPTaskService::DeleteByWorkflow($workflowId, \CBPTaskStatus::Running);  // согласования/доп.инфо
         $root->arEventsMap = [];   // снять подписки на внешние события и таймеры (станут no-op)
     }
+
+    public static function debug(string $workflowId, string $eventName, array $params = []): void
+    {
+        \Bitrix\Main\Loader::includeModule('bizproc');
+        $runtime = \CBPRuntime::GetRuntime();
+        $runtime->StartRuntime();
+    
+        echo "state exists: " . (\CBPStateService::exists($workflowId) ? 'Y' : 'N') . "\n";
+    
+        $wf = $runtime->GetWorkflow($workflowId);
+        $rp = new \ReflectionProperty(\CBPWorkflow::class, 'rootActivity');
+        $rp->setAccessible(true);
+        /** @var \CBPActivity $root */
+        $root = $rp->getValue($wf);
+    
+        echo "workflowStatus: " . \CBPWorkflowStatus::Out($root->GetWorkflowStatus())
+           . " | root exec: " . \CBPActivityExecutionStatus::Out($root->executionStatus) . "\n\n";
+    
+        echo "=== arEventsMap (что РЕАЛЬНО подписано на внешние события) ===\n";
+        foreach ($root->arEventsMap as $name => $handlers) {
+            foreach ((array)$handlers as $h) {
+                $line = "  [{$name}] -> " . get_class($h);
+                if ($h instanceof \CBPStateEventActivitySubscriber) {
+                    $re = new \ReflectionProperty(\CBPStateEventActivitySubscriber::class, 'eventDrivenActivity');
+                    $re->setAccessible(true);
+                    $st = $re->getValue($h)->parent;
+                    $line .= " | state={$st->getName()} exec=" . \CBPActivityExecutionStatus::Out($st->executionStatus)
+                           . " isListenTrigerred=" . var_export($st->isListenTrigerred, true);
+                }
+                echo $line . "\n";
+            }
+        }
+        echo "\nВАШ eventName='{$eventName}' подписан: "
+           . (array_key_exists($eventName, $root->arEventsMap) ? 'ДА' : '>>> НЕТ <<<') . "\n";
+        echo "В \$params передан User: " . (isset($params['User']) ? $params['User'] : '>>> НЕТ <<<') . "\n\n";
+    
+        echo "=== Дерево: что сейчас Executing (где БП реально стоит) ===\n";
+        self::dumpTree($root, 0);
+    }
+    
+    private static function dumpTree(\CBPActivity $a, int $depth): void
+    {
+        // показываем только активные ветки + листья-ожидания, чтобы не утонуть
+        $st = $a->executionStatus;
+        $isWait = ($a instanceof \CBPHandleExternalEventActivity)
+            || (method_exists($a, 'GetEventActivity'))
+            || in_array(get_class($a), ['CBPApproveActivity','CBPReviewActivity','CBPRequestInformationActivity','CBPDelayActivity'], true);
+    
+        if ($st === \CBPActivityExecutionStatus::Executing || $isWait) {
+            $extra = '';
+            if ($a instanceof \CBPStateActivity) {
+                $extra .= " isListenTrigerred=" . var_export($a->isListenTrigerred, true);
+            }
+            try { if (!empty($a->Permission)) $extra .= " Permission=" . json_encode($a->Permission, JSON_UNESCAPED_UNICODE); } catch (\Throwable $e) {}
+            echo str_repeat('  ', $depth) . "{$a->getName()} [" . get_class($a) . "] "
+               . \CBPActivityExecutionStatus::Out($st) . $extra . "\n";
+        }
+        foreach ($a->collectNestedActivities() as $c) {
+            self::dumpTree($c, $depth + 1);
+        }
+    }
 }
