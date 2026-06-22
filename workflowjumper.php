@@ -57,27 +57,30 @@ class WorkflowJumper
     private static function normalizeRestingStates(\CBPActivity $root): bool
     {
         $changed = false;
-        foreach ($root->collectNestedActivities() as $state) {
-            if (!($state instanceof \CBPStateActivity)) {
-                continue;
-            }
-            if ($state->executionStatus !== \CBPActivityExecutionStatus::Executing || $state->isListenTrigerred !== true) {
-                continue;
-            }
-    
-            $branchRunning = false;
-            foreach ($state->collectNestedActivities() as $child) {
-                if ($child instanceof \CBPEventDrivenActivity
-                    && $child->executionStatus === \CBPActivityExecutionStatus::Executing) {
-                    $branchRunning = true;   // committed-ветка реально работает — флаг не трогаем
-                    break;
+        $walk = function (\CBPActivity $a) use (&$walk, &$changed) {
+            if (
+                property_exists($a, 'isListenTrigerred')
+                && $a->executionStatus === \CBPActivityExecutionStatus::Executing
+                && $a->isListenTrigerred === true
+            ) {
+                $branchRunning = false;
+                foreach ($a->collectNestedActivities() as $child) {
+                    if ($child instanceof \CBPEventDrivenActivity
+                        && $child->executionStatus === \CBPActivityExecutionStatus::Executing) {
+                        $branchRunning = true;   // ветка реально выполняется — флаг легитимен
+                        break;
+                    }
+                }
+                if (!$branchRunning) {
+                    $a->isListenTrigerred = false;
+                    $changed = true;
                 }
             }
-            if (!$branchRunning) {
-                $state->isListenTrigerred = false;
-                $changed = true;
+            foreach ($a->collectNestedActivities() as $child) {
+                $walk($child);
             }
-        }
+        };
+        $walk($root);
         return $changed;
     }
 
@@ -110,13 +113,23 @@ class WorkflowJumper
     {
         $a->executionStatus = \CBPActivityExecutionStatus::Initialized;
         $a->executionResult = \CBPActivityExecutionResult::None;
-        foreach ($a->collectNestedActivities() ?: [] as $child) {
-            self::resetSubtree($child);
+    
+        // Активити с семантикой «ждать одно из событий» держат флаг срабатывания + список подписок.
+        // reInitialize() ядра их сбрасывает, но он protected и мы его не зовём — делаем сами,
+        // иначе Execute() переподпишет события, а stale-флаг заглушит подписчика
+        // (…EventActivitySubscriber::OnExternalEvent, проверка !isListenTrigerred).
+        if (property_exists($a, 'isListenTrigerred')) {
+            $a->isListenTrigerred = false;
+        }
+        if (property_exists($a, 'arActivityState')) {
+            $a->arActivityState = [];
         }
         if ($a instanceof \CBPStateActivity) {
-            $a->isListenTrigerred = false;
-            $a->arActivityState = [];
             $a->SetNextStateName('');
+        }
+    
+        foreach ($a->collectNestedActivities() ?: [] as $child) {
+            self::resetSubtree($child);
         }
     }
 
