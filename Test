@@ -1,0 +1,283 @@
+$day = date('Y-m-d');
+$days = 1;
+// Для просмотра на сервере. Дополнительный текст ответа может содержать персональные данные.
+$showDetails = false;
+$directory = function_exists('isTestFactServer') && isTestFactServer()
+    ? $_SERVER['DOCUMENT_ROOT'] . '/../logs/php/webservice'
+    : '/var/log/php/webservice';
+$paths = [];
+
+if (PHP_SAPI === 'cli' && isset($argv[1])) {
+    $paths = array_slice($argv, 1);
+} else {
+    for ($i = $days - 1; $i >= 0; $i--) {
+        $paths[] = $directory . '/' . date('Y-m-d', strtotime("$day -$i days")) . '.log';
+    }
+}
+
+// Номера действуют в пределах одного запуска. В вывод не попадают реквизиты запросов.
+$number = static function (array &$seen, string $value): string {
+    if ($value === '') {
+        return 'нет';
+    }
+
+    $id = hash('sha256', $value);
+    $seen[$id] ??= count($seen) + 1;
+
+    return '#' . $seen[$id];
+};
+
+$certificatePeriod = static function (string $encoded, string $time): string {
+    if ($encoded === '') {
+        return 'сертификат отсутствует';
+    }
+
+    if (!function_exists('openssl_x509_parse') || !$time) {
+        return 'срок не проверен';
+    }
+
+    $pem = "-----BEGIN CERTIFICATE-----\n" . chunk_split($encoded, 64, "\n") . "-----END CERTIFICATE-----\n";
+    $parsed = @openssl_x509_parse($pem);
+    $at = strtotime($time);
+
+    if (!isset($parsed['validFrom_time_t'], $parsed['validTo_time_t']) || $at === false) {
+        return 'срок не удалось прочитать';
+    }
+
+    if ($at < $parsed['validFrom_time_t']) {
+        return 'срок ещё не начался';
+    }
+
+    return $at > $parsed['validTo_time_t'] ? 'срок истёк' : 'в пределах срока';
+};
+
+// В сводке отличаем типовой ответ от ошибок с дополнительным описанием.
+$describe500 = static function (string $raw, string $errorId) use ($showDetails): string {
+    $raw = rtrim($raw);
+
+    if ($raw === 'false,' || $raw === 'NULL,' || $raw === "'',") {
+        return 'пустой ответ';
+    }
+
+    if (substr($raw, 0, 1) !== "'" || substr($raw, -2) !== "',") {
+        return 'не удалось разобрать запись';
+    }
+
+    $body = stripslashes(substr($raw, 1, -2));
+    $decoded = json_decode($body, true);
+
+    if (is_string($decoded)) {
+        $body = $decoded;
+    } elseif (is_array($decoded)) {
+        $body = json_encode($decoded, JSON_UNESCAPED_UNICODE | JSON_UNESCAPED_SLASHES);
+    }
+
+    $rest = $body;
+
+    if ($errorId !== '—') {
+        $rest = preg_replace(
+            '/\bErrorId\b[\s":={-]*' . preg_quote($errorId, '/') . '\b/i',
+            '',
+            $rest
+        );
+    }
+
+    $rest = preg_replace('/"(?:message|errorMessage|error)"\s*:/i', '', $rest);
+    $rest = trim($rest, " \t\r\n.,:;\"{}[]()");
+
+    if (preg_match('/^Внутренняя ошибка(?: сервиса| сервера)?$/iuD', $rest)) {
+        return $errorId === '—' ? 'только общая ошибка' : 'только общая ошибка и ErrorId';
+    }
+
+    if (!$showDetails) {
+        return 'в ответе есть другие данные';
+    }
+
+    // Показываем только фрагмент тела ответа /Sign, без заголовков и запроса.
+    $body = preg_replace('/[A-Za-z0-9+\/_=-]{40,}/', '[скрыто]', $body);
+    $body = preg_replace('/[\x00-\x1f\x7f]+/', ' ', $body);
+
+    return 'ответ для локального просмотра — ' . htmlspecialchars(
+        substr($body, 0, 1000),
+        ENT_QUOTES | ENT_SUBSTITUTE,
+        'UTF-8'
+    );
+};
+
+$urls = [];
+$keys = [];
+$certificates = [];
+$summary = [];
+$failed = [];
+$read = 0;
+
+foreach ($paths as $path) {
+    if (!is_file($path) || !is_readable($path)) {
+        echo "Один из журналов webservice недоступен.\n";
+        continue;
+    }
+
+    $log = new SplFileObject($path, 'r');
+    $read++;
+    $sign = false;
+    $time = '';
+
+    foreach ($log as $line) {
+        if (preg_match('/^\d{2}\.\d{2}\.\d{4} \d{2}:\d{2}:\d{2}\s*$/D', $line)) {
+            $time = trim($line);
+            $sign = false;
+            continue;
+        }
+
+        if (strpos($line, "  'url' => ") === 0) {
+            $sign = (bool) preg_match("~^  'url' => '(https?://[^']+/Sign)\??',\s*$~D", $line, $match);
+
+            if (!$sign) {
+                continue;
+            }
+
+            $url = $match[1];
+            $host = strtolower((string) parse_url($url, PHP_URL_HOST));
+            $key = 'нет';
+            $certificate = 'нет';
+            $period = 'запрос не разобран';
+            $registered = false;
+            $status = null;
+            $errorId = '—';
+            $response = false;
+            $rawResponse = '';
+            $mode = '—';
+            $count = 0;
+            $internal = false;
+            continue;
+        }
+
+        if (!$sign) {
+            continue;
+        }
+
+        if (strpos($line, "  'data' => ") === 0) {
+            // CurlWebService пишет JSON одной строкой через var_export.
+            $json = stripslashes(substr(rtrim($line), strlen("  'data' => '"), -2));
+            $body = json_decode($json, true);
+
+            if (!is_array($body['FileHashes'] ?? null)) {
+                $sign = false;
+                continue;
+            }
+
+            $count = count($body['FileHashes']);
+            $encoded = preg_replace('/\s+/', '', (string) ($body['CertificateBase64'] ?? ''));
+            $certificate = $number($certificates, $encoded);
+            $period = $certificatePeriod($encoded, $time);
+
+            if (isset($body['DisableCertificateConfirm'])) {
+                $mode = $body['DisableCertificateConfirm'] ? 'ПИН' : 'СМС';
+            }
+
+            unset($body, $json, $encoded);
+            continue;
+        }
+
+        if (!$response && preg_match("/^ +[0-9]+ => 'X-KONTUR-APIKEY: (.*)',\s*$/iD", $line, $match)) {
+            $key = $number($keys, $match[1]);
+            unset($match);
+            continue;
+        }
+
+        if (!$response && preg_match("/^ +[0-9]+ => 'host: ([^']+)',\s*$/iD", $line, $match)) {
+            $host = strtolower($match[1]);
+            continue;
+        }
+
+        if (preg_match("/^  'responseStatusCode' => ([0-9]{1,3}),/", $line, $match)) {
+            $status = (int) $match[1];
+            continue;
+        }
+
+        if (strpos($line, "  'responseCurlError' => ") === 0) {
+            $sign = false;
+
+            if ($status === null || !$response || !$count) {
+                continue;
+            }
+
+            $target = 'другой адрес или прокси';
+
+            if ($host === 'cloudtest.kontur-ca.ru') {
+                $target = 'тест';
+            } elseif ($host === 'cloud.kontur-ca.ru') {
+                $target = 'прод';
+            }
+
+            $endpoint = $number($urls, $url . '|' . $host);
+            $group = "$target $endpoint, ключ $key, сертификат $certificate ($period), $mode";
+            $summary[$group] ??= [
+                'ok' => 0,
+                'last' => '—',
+                '500' => 0,
+                'other' => 0
+            ];
+
+            if ($status === 200 && $registered) {
+                $summary[$group]['ok']++;
+                $summary[$group]['last'] = $time;
+            } else {
+                $summary[$group][$status === 500 ? '500' : 'other']++;
+
+                if ($status === 500 && $certificate !== 'нет') {
+                    $failed[$certificate] = true;
+                }
+
+                $curl = strpos($line, "  'responseCurlError' => '',") === 0 ? '—' : 'ошибка';
+                $message = $internal ? '  Внутренняя ошибка' : '';
+
+                if ($status === 500) {
+                    $message .= '  (' . $describe500($rawResponse, $errorId) . ')';
+                }
+
+                echo "$time  HTTP $status  ErrorId $errorId  cURL $curl  $mode  Хешей $count  Сертификат $certificate$message\n";
+            }
+
+            continue;
+        }
+
+        if (strpos($line, "  'responseData' => ") === 0) {
+            $response = true;
+
+            if ($status === 500) {
+                $rawResponse = substr($line, strlen("  'responseData' => "));
+            }
+        } elseif ($response && $status === 500) {
+            $rawResponse .= $line;
+        }
+
+        if ($response && preg_match('/"OperationId"\s*:\s*"[^"]+"/i', $line)) {
+            $registered = true;
+        }
+
+        if ($response && strpos($line, 'Внутренняя ошибка') !== false) {
+            $internal = true;
+        }
+
+        if ($response && preg_match('/\bErrorId\b[\s":={-]*([a-z0-9_-]{1,64})(?![a-z0-9_-])/i', $line, $match)) {
+            $errorId = $match[1];
+        }
+    }
+}
+
+if (!$read) {
+    return;
+}
+
+if (!$summary) {
+    echo "В прочитанных журналах не найдено завершённых запросов /Sign с FileHashes.\n";
+    return;
+}
+
+echo "\nСводка /Sign. Разных сертификатов с HTTP 500 — " . count($failed) . "\n";
+
+foreach ($summary as $group => $totals) {
+    echo "$group | HTTP 500 — {$totals['500']}, зарегистрировано — {$totals['ok']}, "
+        . "последняя регистрация — {$totals['last']}, прочее — {$totals['other']}\n";
+}
